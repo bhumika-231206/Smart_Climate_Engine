@@ -82,6 +82,41 @@ All **29** routes registered in [apps/api-express/src/routes/index.ts](../apps/a
 | `GET` | `/api/v1/infra/tree-species` | `load_tree_species_catalog` (`infrastructure.tree_species`) | Active |
 | `GET` | `/api/v1/infra/climate-rules/{project_type}` | Direct `climate.rules` lookup (`404` if missing) | Active |
 
+#### PCMC Pareto alternatives
+
+The optimizer compares the finite estimates after existing project/budget filtering:
+minimize `estimated_cost_crores` and signed `flood_risk_change_pct` (negative is
+a reduction), maximize `heat_reduction_c` and `traffic_change_pct`. A design
+dominates another only if it is no worse on every objective and strictly
+better on at least one. Missing or non-finite objective estimates are excluded
+rather than treated as zero. Identical objective vectors keep one design
+(highest weighted score, then title and canonical design data).
+
+The recommendation has the highest weighted score among distinct frontier
+members. If the frontier is larger than three, additional options maximize
+their minimum Euclidean distance to already selected options after min-max
+normalization over frontier objectives. Ties use the same weighted ranking
+and stable design key. The selected designs are returned in weighted rank
+order. A flood risk increase earns no positive flood mitigation score.
+The frontier is relative to the evaluated designs and these four objectives,
+not a guarantee of municipal compliance or globally optimal engineering.
+
+Each ML-service analyze/simulate candidate includes a `pareto` object:
+
+- `is_optimal`: true for a returned nondominated design.
+- `frontier_size`: number of distinct complete nondominated objective vectors,
+  including those not returned in the shortlist.
+- `deltas_vs_recommended`: signed raw-unit difference (candidate minus
+  recommendation) for each of the four objective fields; percentages are
+  percentage-point differences, not relative percent changes.
+
+The existing candidate brief includes the frontier size and trade-offs, so
+the information also survives in saved Express analysis briefs without a
+database migration. The simulation gateway forwards the structured object;
+persisted Express history does not store the structured Pareto metadata.
+There may be zero, one, two or three candidates; dominated options are never
+used as padding.
+
 ### RAG, Tool Registry & Research Agent *(direct on `:8000`, not yet proxied via Express)*
 
 | Method | Path | Schema / Purpose | Status |

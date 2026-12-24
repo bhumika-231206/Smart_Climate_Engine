@@ -83,16 +83,38 @@ class PCMCAIExplainer:
         elif headroom is not None and headroom < 0:
             brief += f" (exceeds Rs. {budget_crores:g} Cr sanction by Rs. {abs(headroom):.2f} Cr — consider phasing)."
 
+        pareto = candidate.get("pareto")
+        if pareto and pareto["is_optimal"]:
+            brief += (
+                f"\n\nPareto frontier: one of {pareto['frontier_size']} distinct "
+                "non-dominated designs (cost, flood risk, cooling and traffic)."
+            )
+            if is_recommended:
+                brief += " Highest weighted score on this frontier."
+            else:
+                delta = pareto["deltas_vs_recommended"]
+                brief += (
+                    " Differences vs recommended design: "
+                    f"cost {delta['estimated_cost_crores']:+.2f} Cr; "
+                    f"flood risk change {delta['flood_risk_change_pct']:+.1f} percentage points; "
+                    f"cooling {delta['heat_reduction_c']:+.2f} °C; "
+                    f"traffic change {delta['traffic_change_pct']:+.1f} percentage points."
+                )
+
         return brief
 
     def generate_summary(self, candidates: list, project_type: str, location: str, budget_crores: float) -> str:
-        best = candidates[0] if candidates else {}
+        if not candidates:
+            return f"No complete non-dominated designs available for {location} after filtering."
+        best = candidates[0]
+        frontier_size = best.get("pareto", {}).get("frontier_size", len(candidates))
         return (
-            f"Evaluated {len(candidates)} Pareto-optimal designs for {location} ({project_type.replace('_', ' ')}). "
+            f"Selected {len(candidates)} of {frontier_size} distinct Pareto-optimal designs "
+            f"for {location} ({project_type.replace('_', ' ')}). "
             f"The top-ranked option ({best.get('design_title', 'Option 1')}, Rs. {best.get('estimated_cost_crores', 0):.2f} Cr) "
             f"delivers -{best.get('heat_reduction_c', 0):.2f}°C surface cooling, "
             f"{best.get('flood_risk_change_pct', 0):g}% flood risk change, and "
-            f"{best.get('carbon_offset_t_per_yr', 0):.1f} t CO₂/yr offset within PCMC climate rules."
+            f"{best.get('carbon_offset_t_per_yr', 0):.1f} t CO₂/yr estimated offset."
         )
 
 

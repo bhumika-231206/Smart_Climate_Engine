@@ -38,7 +38,7 @@ _SPECIES = [
 ]
 
 
-class TestSimulateParkAreaValidation(unittest.TestCase):
+class TestSimulateCandidates(unittest.TestCase):
     def _post(self, payload: dict):
         explainer = MagicMock()
         explainer.explain_candidate.return_value = "test brief"
@@ -73,3 +73,26 @@ class TestSimulateParkAreaValidation(unittest.TestCase):
         resp = self._post({"project_type": "road", "length_km": 2.0})
         self.assertEqual(resp.status_code, 200)
         self.assertGreater(resp.json()["data"]["count"], 0)
+
+    def test_drainage_excludes_dominated_design_and_reports_tradeoffs(self):
+        # Real optimizer and explainer; only the database catalog is substituted.
+        with patch("app.services.pcmc_optimizer.load_tree_species_catalog", return_value=_SPECIES):
+            resp = _client.post("/api/v1/infra/simulate", json={"project_type": "drainage", "length_km": 2.0})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()["data"]
+        candidates = data["candidates"]
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(len(candidates), 2)
+        self.assertNotIn("Smart Telemetry Hybrid Drainage Network",
+                         [c["design_title"] for c in candidates])
+        self.assertTrue(candidates[0]["is_recommended"])
+        self.assertIn("Pareto frontier", candidates[0]["brief"])
+        self.assertIn("Differences vs recommended design", candidates[1]["brief"])
+        for candidate in candidates:
+            self.assertTrue(candidate["pareto"]["is_optimal"])
+            self.assertEqual(candidate["pareto"]["frontier_size"], 2)
+            deltas = candidate["pareto"]["deltas_vs_recommended"]
+            self.assertEqual(set(deltas), {"estimated_cost_crores", "flood_risk_change_pct",
+                                           "heat_reduction_c", "traffic_change_pct"})
+            for field, delta in deltas.items():
+                self.assertAlmostEqual(delta, candidate[field] - candidates[0][field])

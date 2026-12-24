@@ -2,6 +2,7 @@
 PCMC Multi-Objective Optimizer
 Generates Pareto-optimal design candidates calibrated with infrastructure.tree_species from PostgreSQL.
 """
+import json
 import math
 from typing import Any, Dict, List, Optional
 from app.db import query_all
@@ -63,6 +64,104 @@ def _find_species(catalog: List[Dict[str, Any]], query: Optional[str]) -> Dict[s
     return catalog[0]
 
 
+# Compare engineering estimates directly, not the normalized priority scores.
+# Multipliers convert each field to a minimization objective.
+_PARETO_OBJECTIVES = (
+    ("estimated_cost_crores", 1),
+    ("flood_risk_change_pct", 1),  # negative = reduction; positive = adverse impact
+    ("heat_reduction_c", -1),
+    ("traffic_change_pct", -1),
+)
+
+
+def _objective_vector(candidate: dict) -> Optional[tuple]:
+    values = []
+    for field, direction in _PARETO_OBJECTIVES:
+        value = candidate.get(field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None
+        values.append(direction * value)
+    return tuple(values)
+
+
+def _dominates(a: tuple, b: tuple) -> bool:
+    return all(x <= y for x, y in zip(a, b)) and any(x < y for x, y in zip(a, b))
+
+
+def _ranking_key(candidate: dict) -> tuple:
+    score = candidate.get("score")
+    if not isinstance(score, (int, float)) or not math.isfinite(score):
+        score = -math.inf
+    # Stable ties even when the same designs arrive in a different order.
+    return (-score, str(candidate.get("design_title", "")), json.dumps(candidate, sort_keys=True))
+
+
+def _select_pareto_candidates(candidates: List[dict], limit: int = 3) -> List[dict]:
+    """Select distinct nondominated objective vectors, then diversify the shortlist.
+
+    Incomplete/non-finite objective rows cannot be certified as Pareto-optimal.
+    Equal vectors represent the same trade-off; keep the best-ranked design.
+    """
+    if limit <= 0:
+        return []
+
+    by_vector = {}
+    for candidate in candidates:
+        vector = _objective_vector(candidate)
+        if vector is None:
+            continue
+        previous = by_vector.get(vector)
+        if previous is None or _ranking_key(candidate) < _ranking_key(previous):
+            by_vector[vector] = candidate
+
+    frontier = [
+        (vector, candidate)
+        for vector, candidate in by_vector.items()
+        if not any(_dominates(other, vector) for other in by_vector)
+    ]
+    if not frontier:
+        return []
+
+    frontier.sort(key=lambda item: _ranking_key(item[1]))
+    # The highest weighted score remains the recommendation. Fill the remaining
+    # slots by maximin distance over normalized objectives to expose trade-offs.
+    dimensions = list(zip(*(vector for vector, _ in frontier)))
+    ranges = [max(values) - min(values) for values in dimensions]
+
+    def distance(a: tuple, b: tuple) -> float:
+        return sum(((x - y) / span) ** 2 for x, y, span in zip(a, b, ranges) if span)
+
+    selected = [frontier[0]]
+    remaining = frontier[1:]
+    while remaining and len(selected) < limit:
+        # remaining is in weighted-rank order: max() keeps the first on ties.
+        best = max(remaining, key=lambda item: min(distance(item[0], vector) for vector, _ in selected))
+        selected.append(best)
+        remaining.remove(best)
+
+    selected.sort(key=lambda item: _ranking_key(item[1]))
+    recommended = selected[0][1]
+    return [
+        {
+            **candidate,
+            "pareto": {
+                "is_optimal": True,
+                "frontier_size": len(frontier),
+                "deltas_vs_recommended": {
+                    field: round(candidate[field] - recommended[field], 6)
+                    for field, _ in _PARETO_OBJECTIVES
+                },
+            },
+        }
+        for _, candidate in selected
+    ]
+
+
+def _flood_score(change_pct: float, scale: float) -> float:
+    """Flood risk increases must not earn a positive mitigation score."""
+    return max(0.0, min(1.0, -change_pct / scale))
+
+
 def generate_candidates(
     project_type: str,
     length_km: float,
@@ -81,7 +180,7 @@ def generate_candidates(
     spatial_form: str = "corridor",
 ) -> List[dict]:
     """
-    Generate 3-4 Pareto-optimal design candidates ranked by weighted multi-objective score.
+    Generate up to three distinct Pareto-optimal designs, ranked by weighted score.
     """
     if project_type == "park" and area_hectares is not None:
         if not math.isfinite(area_hectares) or area_hectares <= 0:
@@ -128,7 +227,7 @@ def generate_candidates(
                     cost_norm = max(0.0, 1.0 - result["estimated_cost_crores"] / max(1.0, budget_crores))
                     heat_norm = min(1.0, result["heat_reduction_c"] / 2.4)
                     traffic_norm = min(1.0, result["traffic_change_pct"] / 48.0)
-                    flood_norm = min(1.0, abs(result["flood_risk_change_pct"]) / 10.0)
+                    flood_norm = _flood_score(result["flood_risk_change_pct"], 10.0)
 
                     score = round(
                         priority_cost * cost_norm
@@ -205,7 +304,7 @@ def generate_candidates(
             cost_norm = max(0.0, 1.0 - res["estimated_cost_crores"] / max(1.0, budget_crores * 1.2))
             heat_norm = min(1.0, res["heat_reduction_c"] / 1.2)
             traffic_norm = min(1.0, res["traffic_change_pct"] / 40.0)
-            flood_norm = min(1.0, abs(res["flood_risk_change_pct"]) / 10.0)
+            flood_norm = _flood_score(res["flood_risk_change_pct"], 10.0)
             score = round(
                 priority_cost * cost_norm + priority_traffic * traffic_norm + priority_heat * heat_norm + priority_flood * flood_norm,
                 3,
@@ -270,7 +369,7 @@ def generate_candidates(
 
             cost_norm = max(0.0, 1.0 - cost_cr / max(1.0, budget_crores))
             heat_norm = min(1.0, s["heat"] / 1.5)
-            flood_norm = min(1.0, abs(s["flood"]) / 45.0)
+            flood_norm = _flood_score(s["flood"], 45.0)
             score = round(priority_cost * cost_norm + priority_heat * heat_norm + priority_flood * flood_norm + priority_traffic * 0.5, 3)
 
             candidates.append(
@@ -303,7 +402,7 @@ def generate_candidates(
                 continue
             heat_norm = min(1.0, result["heat_reduction_c"] / 2.5)
             cost_norm = max(0.0, 1.0 - result["estimated_cost_crores"] / max(1.0, budget_crores))
-            flood_norm = min(1.0, abs(result["flood_risk_change_pct"]) / 20.0)
+            flood_norm = _flood_score(result["flood_risk_change_pct"], 20.0)
             score = round(priority_heat * heat_norm + priority_cost * cost_norm + priority_flood * flood_norm + priority_traffic * 0.4, 3)
             candidates.append(
                 {
@@ -332,7 +431,7 @@ def generate_candidates(
             cost_norm = max(0.0, 1.0 - res["estimated_cost_crores"] / max(1.0, budget_crores))
             heat_norm = min(1.0, res["heat_reduction_c"] / 1.5)
             traffic_norm = min(1.0, res["traffic_change_pct"] / 40.0)
-            flood_norm = min(1.0, abs(res["flood_risk_change_pct"]) / 10.0)
+            flood_norm = _flood_score(res["flood_risk_change_pct"], 10.0)
             score = round(priority_cost * cost_norm + priority_heat * heat_norm + priority_traffic * traffic_norm + priority_flood * flood_norm, 3)
             candidates.append(
                 {
@@ -355,7 +454,7 @@ def generate_candidates(
             res = estimator.estimate_water_line(length_km, perm, strip, budget_crores)
             cost_norm = max(0.0, 1.0 - res["estimated_cost_crores"] / max(1.0, budget_crores))
             heat_norm = min(1.0, res["heat_reduction_c"] / 1.5)
-            flood_norm = min(1.0, abs(res["flood_risk_change_pct"]) / 10.0)
+            flood_norm = _flood_score(res["flood_risk_change_pct"], 10.0)
             score = round(priority_cost * cost_norm + priority_heat * heat_norm + priority_flood * flood_norm + priority_traffic * 0.5, 3)
             candidates.append(
                 {
@@ -418,7 +517,7 @@ def generate_candidates(
             cost_norm = max(0.0, 1.0 - res["estimated_cost_crores"] / max(1.0, budget_crores))
             heat_norm = min(1.0, res["heat_reduction_c"] / 2.4)
             traffic_norm = min(1.0, res["traffic_change_pct"] / 30.0)
-            flood_norm = min(1.0, abs(res["flood_risk_change_pct"]) / 15.0)
+            flood_norm = _flood_score(res["flood_risk_change_pct"], 15.0)
             score = round(
                 priority_cost * cost_norm
                 + priority_heat * heat_norm
@@ -443,15 +542,4 @@ def generate_candidates(
                 }
             )
 
-    candidates.sort(key=lambda x: x.get("score", 0), reverse=True)
-
-    # Deduplicate by design_title + estimated_cost_crores to keep diverse options
-    seen = set()
-    unique: List[dict] = []
-    for c in candidates:
-        key = (c.get("design_title"), c.get("estimated_cost_crores"), c.get("tree_strip_width_m"), c.get("permeable_paving_pct"))
-        if key not in seen:
-            seen.add(key)
-            unique.append(c)
-
-    return unique[:3]
+    return _select_pareto_candidates(candidates)
